@@ -1,0 +1,9 @@
+DROP TABLE IF EXISTS settings;
+DROP TABLE IF EXISTS audit_logs;
+DROP TABLE IF EXISTS ai_usage;
+DROP TABLE IF EXISTS ai_messages;
+DROP TABLE IF EXISTS ai_sessions;
+DROP TABLE IF EXISTS notifications;
+DROP TABLE IF EXISTS access_grants;
+DROP TABLE IF EXISTS access_requests;
+DROP TABLE IF EXISTS users;

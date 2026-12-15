@@ -1,0 +1,134 @@
+{
+  "realm": "mrta-dev",
+  "enabled": true,
+  "displayName": "MRTA Data Portal (Dev)",
+  "roles": {
+    "realm": [
+      { "name": "viewer", "description": "ผู้ใช้ทั่วไป" },
+      { "name": "analyst", "description": "นักวิเคราะห์ข้อมูล" },
+      { "name": "data_owner", "description": "เจ้าของข้อมูล" },
+      { "name": "admin", "description": "ผู้ดูแลระบบ" }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "web-portal",
+      "name": "MRTA Web Portal",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "redirectUris": ["http://localhost:5173/*", "http://127.0.0.1:5173/*", "http://127.0.0.1:5175/*", "http://localhost:5175/*"],
+      "webOrigins": ["http://localhost:5173", "http://127.0.0.1:5173", "http://127.0.0.1:5175", "http://localhost:5175"],
+      "attributes": { "pkce.code.challenge.method": "S256" },
+      "protocolMappers": [
+        {
+          "name": "mrta-api-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "mrta-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "department-mapper",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "department",
+            "claim.name": "department",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "org-code-mapper",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "org_code",
+            "claim.name": "org_code",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "mrta-api",
+      "name": "MRTA API Service",
+      "enabled": true,
+      "bearerOnly": true
+    },
+    {
+      "clientId": "mrta-api-admin",
+      "name": "MRTA API Admin Client",
+      "enabled": true,
+      "serviceAccountsEnabled": true,
+      "secret": "mrta-dev-admin-secret"
+    }
+  ],
+  "users": [
+    {
+      "id": "11111111-1111-4111-8111-111111111104",
+      "username": "viewer1",
+      "enabled": true,
+      "firstName": "ธนกร",
+      "lastName": "วงศ์ใหญ่",
+      "email": "thanakorn.w@mrta.go.th",
+      "attributes": { "department": ["ฝ่ายรายได้"], "org_code": ["ฝรด."] },
+      "credentials": [{ "type": "password", "value": "test1234", "temporary": false }],
+      "realmRoles": ["viewer"]
+    },
+    {
+      "id": "11111111-1111-4111-8111-111111111103",
+      "username": "analyst1",
+      "enabled": true,
+      "firstName": "นที",
+      "lastName": "สมใจ",
+      "email": "natee.s@mrta.go.th",
+      "attributes": { "department": ["ฝ่ายเทคโนโลยีสารสนเทศ"], "org_code": ["ฝทส."] },
+      "credentials": [{ "type": "password", "value": "test1234", "temporary": false }],
+      "realmRoles": ["analyst"]
+    },
+    {
+      "id": "11111111-1111-4111-8111-111111111102",
+      "username": "owner1",
+      "enabled": true,
+      "firstName": "ประเสริฐ",
+      "lastName": "อินทร์แก้ว",
+      "email": "prasert.i@mrta.go.th",
+      "attributes": { "department": ["ฝ่ายปฏิบัติการ"], "org_code": ["ฝปก."] },
+      "credentials": [{ "type": "password", "value": "test1234", "temporary": false }],
+      "realmRoles": ["data_owner", "analyst"]
+    },
+    {
+      "id": "11111111-1111-4111-8111-111111111105",
+      "username": "malee.t",
+      "enabled": true,
+      "firstName": "มาลี",
+      "lastName": "ทองดี",
+      "email": "malee.t@mrta.go.th",
+      "attributes": { "department": ["ฝ่ายบริหารทรัพยากรบุคคล"], "org_code": ["ฝทบ."] },
+      "credentials": [{ "type": "password", "value": "test1234", "temporary": false }],
+      "realmRoles": ["data_owner"]
+    },
+    {
+      "id": "11111111-1111-4111-8111-111111111101",
+      "username": "admin1",
+      "enabled": true,
+      "firstName": "ศิริพร",
+      "lastName": "แสงทอง",
+      "email": "siriporn.s@mrta.go.th",
+      "attributes": { "department": ["ฝ่ายเทคโนโลยีสารสนเทศ"], "org_code": ["ฝทส."] },
+      "credentials": [{ "type": "password", "value": "test1234", "temporary": false }],
+      "realmRoles": ["admin", "data_owner", "analyst"]
+    }
+  ]
+}

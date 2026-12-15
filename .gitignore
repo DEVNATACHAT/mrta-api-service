@@ -1,0 +1,22 @@
+# Environment files
+.env
+.env.local
+docker/.env
+
+# Build artifacts & binaries
+bin/
+dist/
+*.exe
+*.out
+coverage.out
+
+# Python (ai-agent)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# OS & logs
+.DS_Store
+*.log

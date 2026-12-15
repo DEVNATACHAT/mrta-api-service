@@ -1,0 +1,1828 @@
+openapi: 3.1.0
+info:
+  title: MRTA Data Portal API (mrta-api-service)
+  version: 0.1.0-draft
+  summary: Backend API ของ MRTA Data Portal ให้ web-portal (React + Vite) เรียกใช้
+  description: |
+    **Source of truth** ของ contract `/v1/*` ระหว่าง web-portal (กลุ่ม A) กับ mrta-api-service (กลุ่ม B) — ข้อตกลง C8 ใน 03-Contracts.
+
+    ## Conventions
+    - Base path: `/v1` (ยกเว้น `GET /health`)
+    - Auth: `Authorization: Bearer <Keycloak access token>` ตรวจผ่าน JWKS + `iss`, `aud`, `exp` · roles/department อ่านจาก token
+    - สิทธิ์ตัดสินที่ backend เท่านั้น (Authoritative) — UI ซ่อนปุ่มได้แต่ไม่ใช่การคุมสิทธิ์
+    - Error: RFC 9457 `application/problem+json` (schema `Problem`) ทุก 4xx/5xx
+    - Pagination: query `page` (เริ่ม 1), `page_size` (default 20, max 100) → `{items, total, page, page_size}`
+    - Headers: `X-Request-Id` (client ส่งได้; ถ้าไม่ส่ง server สร้างให้และส่งกลับทุก response), `Accept-Language: th|en` (default `th`, ใช้กับ `title`/`detail` ของ error และข้อความ notification), `Idempotency-Key` (UUID) บน POST ที่สร้างข้อมูล — key เดิม + body เดิมภายใน 24 ชม. คืนผลเดิม, key เดิม + body ต่าง → 409
+    - Rate limit / AI quota: 429 + `Retry-After` (วินาที)
+    - เวลาเป็น ISO 8601 UTC (`2026-12-15T03:00:00Z`) · UI แสดงเป็น พ.ศ. เอง
+    - ทุกการเข้าถึงข้อมูล / เปลี่ยน role / AI query ถูกบันทึก audit log
+
+    ## Roles (PROPOSAL — รอ C6)
+    `viewer` < `analyst` < `data_owner` < `admin` (realm roles ใน Keycloak). `data_owner` ใช้กับ dataset ที่ตนเป็นเจ้าของ.
+
+    ## Classification (PROPOSAL — รอ C1)
+    `public | internal | confidential | secret` — ค่าต้องตรงกันทั้ง A, B, C · `secret` ไม่เข้า RAG เด็ดขาด (C5).
+  contact:
+    name: กลุ่ม B-backend (mrta-api-service)
+servers:
+  - url: http://localhost:8080
+    description: local
+  - url: https://data-portal.mrta.internal/api
+    description: ตัวอย่าง (ยังไม่กำหนด)
+security:
+  - bearerAuth: []
+tags:
+  - name: system
+  - name: me
+  - name: datasets
+  - name: dashboards
+  - name: access
+    description: คำขอสิทธิ์และสิทธิ์ที่ได้รับ (access requests / grants)
+  - name: notifications
+  - name: ai
+    description: AI Chat (RAG บน Ollama) — permission-aware, ไม่รวม secret
+  - name: admin
+    description: ต้องมี role `admin`
+
+paths:
+  /health:
+    get:
+      tags: [system]
+      operationId: getHealth
+      summary: Health check (ไม่ต้อง auth)
+      security: []
+      responses:
+        '200':
+          description: ระบบพร้อมใช้งาน
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+              example:
+                status: ok
+                version: 0.1.0
+                checks: { db: ok, redis: ok, openmetadata: ok, trino: ok, superset: ok, ollama: degraded }
+        '503':
+          description: dependency หลัก (db/redis) ไม่พร้อม
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+
+  /v1/me:
+    get:
+      tags: [me]
+      operationId: getMe
+      summary: ข้อมูลผู้ใช้ปัจจุบัน + roles + สรุปสิทธิ์
+      description: 'Role: ผู้ใช้ที่ล็อกอินทุกคน'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: OK
+          headers: { X-Request-Id: { $ref: '#/components/headers/X-Request-Id' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Me' }
+              example:
+                user: { id: 7b1c2e4a-0f1d-4c55-9b0e-2f6a1c9d0e11, username: somchai.j, display_name: สมชาย ใจดี, email: somchai.j@mrta.co.th, status: active }
+                roles: [analyst]
+                department: ฝปก.
+                permissions:
+                  max_classification: internal
+                  can_request_access: true
+                  can_review_requests: false
+                  is_admin: false
+                  active_grants: 3
+                  pending_requests: 1
+                  ai_enabled: true
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/datasets:
+    get:
+      tags: [datasets]
+      operationId: listDatasets
+      summary: ค้นหา/แสดงรายการ dataset (Data Catalog)
+      description: |
+        Role: viewer ขึ้นไป. แสดงเฉพาะ metadata ของ dataset ที่ผู้ใช้ "มองเห็นได้" — `secret` แสดงเฉพาะผู้ที่มี grant/owner/admin.
+        ข้อมูลจาก OpenMetadata.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - name: q
+          in: query
+          description: คำค้น (ชื่อ, คำอธิบาย, ชื่อคอลัมน์)
+          schema: { type: string, maxLength: 200 }
+          example: ผู้โดยสาร สายสีน้ำเงิน
+        - name: category
+          in: query
+          description: หมวดข้อมูล (ตาม Data Dictionary 00-SPD-074)
+          schema: { type: string }
+          example: ridership
+        - name: classification
+          in: query
+          schema: { $ref: '#/components/schemas/Classification' }
+        - name: owner
+          in: query
+          description: ส่วนงานเจ้าของ
+          schema: { type: string }
+          example: ฝปก.
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: OK
+          headers: { X-Request-Id: { $ref: '#/components/headers/X-Request-Id' } }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageMeta'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/DatasetSummary' } }
+              example:
+                items:
+                  - id: ridership.blue_line_daily
+                    title: ข้อมูลจำนวนผู้โดยสารโครงการรถไฟฟ้าสายสีน้ำเงิน รายวัน
+                    description: จำนวนผู้โดยสารรวมรายวันของรถไฟฟ้ามหานครสายสีน้ำเงิน
+                    category: ridership
+                    classification: internal
+                    owner: { department: ฝปก., name: กองบริหารการเดินรถ }
+                    tags: [ผู้โดยสาร, สายสีน้ำเงิน, รายวัน]
+                    quality_score: 92.4
+                    last_refreshed_at: '2026-12-15T01:00:00Z'
+                    my_access: granted
+                total: 6
+                page: 1
+                page_size: 20
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /v1/datasets/{datasetId}:
+    get:
+      tags: [datasets]
+      operationId: getDataset
+      summary: รายละเอียด dataset (metadata, columns, quality, owner, refresh, my_access)
+      description: 'Role: viewer ขึ้นไป (ต้องมองเห็น dataset ได้). ไม่คืนตัวข้อมูล — ใช้ /preview หรือ /download'
+      parameters:
+        - $ref: '#/components/parameters/DatasetId'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: OK
+          headers: { X-Request-Id: { $ref: '#/components/headers/X-Request-Id' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DatasetDetail' }
+              example:
+                id: ridership.blue_line_daily
+                title: ข้อมูลจำนวนผู้โดยสารโครงการรถไฟฟ้าสายสีน้ำเงิน รายวัน
+                description: จำนวนผู้โดยสารรวมรายวันของรถไฟฟ้ามหานครสายสีน้ำเงิน (ต้นทาง Excel จาก ฝปก.)
+                category: ridership
+                classification: internal
+                owner: { department: ฝปก., name: กองบริหารการเดินรถ }
+                tags: [ผู้โดยสาร, สายสีน้ำเงิน, รายวัน]
+                source_format: Excel
+                table_fqn: trino.gold.ridership_blue_line_daily
+                version: '1.3'
+                row_count: 1461
+                columns:
+                  - { name: MRTBlueLineDailyPassengerID, data_type: bigint, description: รหัสลำดับของข้อมูล (PK), nullable: false, is_primary_key: true, pii: false }
+                  - { name: MRTBlueLineDailyPassengerLineFullNameTH, data_type: varchar(100), description: ชื่อโครงการรถไฟฟ้า, nullable: false, is_primary_key: false, pii: false }
+                  - { name: MRTBlueLineDailyPassengerYear, data_type: integer, description: ปี (พ.ศ.), nullable: false, is_primary_key: false, pii: false }
+                  - { name: MRTBlueLineDailyPassengerMonth, data_type: varchar(10), description: เดือน, nullable: false, is_primary_key: false, pii: false }
+                  - { name: MRTBlueLineDailyPassengerDate, data_type: integer, description: วันที่, nullable: false, is_primary_key: false, pii: false }
+                  - { name: MRTBlueLineDailyPassengerTotal, data_type: bigint, description: จำนวนผู้โดยสารรวม, nullable: false, is_primary_key: false, pii: false }
+                quality_score:
+                  overall: 92.4
+                  dimensions: { completeness: 99.1, accuracy: 90.0, consistency: 95.5, timeliness: 85.0, validity: 92.5 }
+                  evaluated_at: '2026-12-15T01:10:00Z'
+                refresh: { schedule: 'daily 07:00 Asia/Bangkok', last_refreshed_at: '2026-12-15T00:00:00Z', next_refresh_at: '2026-12-16T00:00:00Z', status: success }
+                my_access: { level: granted, can_preview: true, can_download: true, grant_id: 4a8f1d2c-6b1e-4c3d-9a7f-0e2b5c6d7e8f, expires_at: '2027-03-15T00:00:00Z', pending_request_id: null }
+                updated_at: '2026-12-15T00:00:00Z'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/datasets/{datasetId}/lineage:
+    get:
+      tags: [datasets]
+      operationId: getDatasetLineage
+      summary: Lineage ของ dataset (upstream/downstream จาก OpenMetadata)
+      description: 'Role: viewer ขึ้นไป. node ที่ผู้ใช้มองไม่เห็นจะถูกแสดงเป็น `restricted: true` ไม่มีชื่อ'
+      parameters:
+        - $ref: '#/components/parameters/DatasetId'
+        - $ref: '#/components/parameters/RequestId'
+        - name: depth
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 5, default: 2 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Lineage' }
+              example:
+                dataset_id: ridership.blue_line_daily
+                nodes:
+                  - { id: raw.blue_line_passenger_xlsx, title: ไฟล์ Excel ผู้โดยสารสายสีน้ำเงิน (Bronze), type: source, restricted: false }
+                  - { id: silver.ridership_blue_line_daily, title: ผู้โดยสารสายสีน้ำเงินรายวัน (Silver), type: table, restricted: false }
+                  - { id: ridership.blue_line_daily, title: ข้อมูลจำนวนผู้โดยสารโครงการรถไฟฟ้าสายสีน้ำเงิน รายวัน, type: table, restricted: false }
+                  - { id: dash.ridership_overview, title: Dashboard ภาพรวมผู้โดยสาร 4 สาย, type: dashboard, restricted: false }
+                edges:
+                  - { from: raw.blue_line_passenger_xlsx, to: silver.ridership_blue_line_daily }
+                  - { from: silver.ridership_blue_line_daily, to: ridership.blue_line_daily }
+                  - { from: ridership.blue_line_daily, to: dash.ridership_overview }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/datasets/{datasetId}/preview:
+    get:
+      tags: [datasets]
+      operationId: previewDataset
+      summary: ดูตัวอย่างข้อมูล (สูงสุด 100 แถว, mask PII)
+      description: |
+        Role: ต้องมีสิทธิ์อ่าน dataset (public/internal ตาม role, หรือ owner, หรือ active grant).
+        Trino read-only + `LIMIT` ≤ `previewRowLimit` (≤ 100) + timeout. คอลัมน์ `pii: true` ถูก mask ก่อนส่งออก
+        และระบุใน field `masked_columns` และ header `X-Masked-Columns`. บันทึก audit `dataset.preview`.
+      parameters:
+        - $ref: '#/components/parameters/DatasetId'
+        - $ref: '#/components/parameters/RequestId'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
+      responses:
+        '200':
+          description: OK
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+            X-Masked-Columns: { $ref: '#/components/headers/X-Masked-Columns' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DatasetPreview' }
+              example:
+                dataset_id: ridership.blue_line_daily
+                columns:
+                  - { name: MRTBlueLineDailyPassengerYear, data_type: integer, pii: false }
+                  - { name: MRTBlueLineDailyPassengerMonth, data_type: varchar(10), pii: false }
+                  - { name: MRTBlueLineDailyPassengerDate, data_type: integer, pii: false }
+                  - { name: MRTBlueLineDailyPassengerTotal, data_type: bigint, pii: false }
+                rows:
+                  - [2569, ธันวาคม, 1, 512340]
+                  - [2569, ธันวาคม, 2, 498775]
+                  - [2569, ธันวาคม, 3, 505112]
+                row_count: 3
+                limit: 100
+                truncated: false
+                masked_columns: []
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '504':
+          description: Trino query timeout
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /v1/datasets/{datasetId}/download:
+    get:
+      tags: [datasets]
+      operationId: downloadDataset
+      summary: ดาวน์โหลด dataset (csv | xlsx, stream)
+      description: |
+        Role: ต้องเป็น owner หรือมี active grant ที่ `can_download` (public ดาวน์โหลดได้ทุกคน) — ไม่มี → 403.
+        Response เป็น stream (chunked) พร้อม `Content-Disposition`. PII ถูก mask เช่นเดียวกับ preview. บันทึก audit `dataset.download`.
+        CSV เป็น UTF-8 with BOM เพื่อให้ Excel เปิดภาษาไทยได้.
+      parameters:
+        - $ref: '#/components/parameters/DatasetId'
+        - $ref: '#/components/parameters/RequestId'
+        - name: format
+          in: query
+          required: true
+          schema: { type: string, enum: [csv, xlsx], default: csv }
+      responses:
+        '200':
+          description: ไฟล์ (stream)
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+            X-Masked-Columns: { $ref: '#/components/headers/X-Masked-Columns' }
+            Content-Disposition:
+              schema: { type: string }
+              example: attachment; filename="ridership.blue_line_daily_20261215.csv"
+          content:
+            text/csv:
+              schema: { type: string }
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, contentEncoding: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /v1/dashboards:
+    get:
+      tags: [dashboards]
+      operationId: listDashboards
+      summary: รายการ dashboard (Superset) ที่ผู้ใช้มองเห็น
+      description: 'Role: viewer ขึ้นไป'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - name: q
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageMeta'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/Dashboard' } }
+              example:
+                items:
+                  - id: dash.ridership_overview
+                    title: ภาพรวมผู้โดยสาร 4 สาย (น้ำเงิน ม่วง เหลือง ชมพู)
+                    description: ผู้โดยสารรายวัน/รายเดือนแยกตามสาย
+                    classification: internal
+                    owner: { department: ฝปก., name: กองบริหารการเดินรถ }
+                    dataset_ids: [ridership.blue_line_daily, ridership.purple_line_daily]
+                    thumbnail_url: null
+                    updated_at: '2026-12-15T01:00:00Z'
+                total: 1
+                page: 1
+                page_size: 20
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/dashboards/{dashboardId}:
+    get:
+      tags: [dashboards]
+      operationId: getDashboard
+      summary: รายละเอียด dashboard
+      description: 'Role: viewer ขึ้นไป (ต้องมองเห็น dashboard)'
+      parameters:
+        - $ref: '#/components/parameters/DashboardId'
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Dashboard' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/dashboards/{dashboardId}/guest-token:
+    post:
+      tags: [dashboards]
+      operationId: createDashboardGuestToken
+      summary: ออก Superset guest token อายุสั้นสำหรับ embed
+      description: |
+        Role: viewer ขึ้นไป + สิทธิ์อ่าน dashboard. RLS filter คำนวณที่ server จาก role/department/grant ของผู้ใช้ —
+        client ส่ง filter เองไม่ได้. อายุ = `guestTokenTtlSeconds` (setting). ไม่ต้องใช้ Idempotency-Key (ไม่สร้าง resource ถาวร).
+        บันทึก audit `dashboard.view`.
+      parameters:
+        - $ref: '#/components/parameters/DashboardId'
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GuestToken' }
+              example:
+                token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjp7fX0.sig
+                expires_at: '2026-12-15T03:05:00Z'
+                superset_dashboard_uuid: 5e1f0c2a-9d4b-4e8a-a1c3-7f2b6d9e0a14
+                superset_domain: https://bi.mrta.internal
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '502':
+          description: Superset ไม่ตอบ
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /v1/access-requests:
+    post:
+      tags: [access]
+      operationId: createAccessRequest
+      summary: ยื่นคำขอสิทธิ์เข้าถึง dataset
+      description: |
+        Role: viewer ขึ้นไป. ผู้อนุมัติ = data_owner ของ dataset (หรือ admin). ห้ามยื่นซ้ำขณะมีคำขอ pending ของ dataset เดิม → 409.
+        สร้าง notification ให้ผู้อนุมัติ.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AccessRequestCreate' }
+            example:
+              dataset_id: ridership.blue_line_daily
+              access_level: download
+              purpose: วิเคราะห์แนวโน้มผู้โดยสารช่วงปีใหม่ 2570 เพื่อวางแผนเพิ่มขบวนรถ
+              requested_duration_days: 90
+      responses:
+        '201':
+          description: Created
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+            Location: { schema: { type: string }, example: /v1/access-requests/9c2d1e7a-3b4f-4a6c-8d9e-1f2a3b4c5d6e }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccessRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    get:
+      tags: [access]
+      operationId: listAccessRequests
+      summary: รายการคำขอสิทธิ์ (ของฉัน / ที่รอฉันพิจารณา)
+      description: 'Role: viewer ขึ้นไป. `scope=to-review` ต้องเป็น data_owner หรือ admin (ไม่ใช่ → 403)'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - name: scope
+          in: query
+          schema: { type: string, enum: [mine, to-review], default: mine }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/AccessRequestStatus' }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageMeta'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/AccessRequest' } }
+              example:
+                items:
+                  - id: 9c2d1e7a-3b4f-4a6c-8d9e-1f2a3b4c5d6e
+                    dataset_id: ridership.blue_line_daily
+                    dataset_title: ข้อมูลจำนวนผู้โดยสารโครงการรถไฟฟ้าสายสีน้ำเงิน รายวัน
+                    classification: internal
+                    requester: { id: 7b1c2e4a-0f1d-4c55-9b0e-2f6a1c9d0e11, display_name: สมชาย ใจดี, department: ฝนย. }
+                    access_level: download
+                    purpose: วิเคราะห์แนวโน้มผู้โดยสารช่วงปีใหม่ 2570 เพื่อวางแผนเพิ่มขบวนรถ
+                    requested_duration_days: 90
+                    status: pending
+                    reviewer: null
+                    review_comment: null
+                    created_at: '2026-12-15T02:00:00Z'
+                    reviewed_at: null
+                total: 1
+                page: 1
+                page_size: 20
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/access-requests/{id}:
+    get:
+      tags: [access]
+      operationId: getAccessRequest
+      summary: รายละเอียดคำขอสิทธิ์
+      description: 'Role: ผู้ยื่น, data_owner ของ dataset หรือ admin'
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccessRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/access-requests/{id}/approve:
+    post:
+      tags: [access]
+      operationId: approveAccessRequest
+      summary: อนุมัติคำขอ → สร้าง access grant
+      description: |
+        Role: data_owner ของ dataset หรือ admin. ผู้ยื่นอนุมัติคำขอตัวเองไม่ได้ (403). คำขอต้องเป็น `pending` (ไม่ใช่ → 409).
+        สร้าง AccessGrant (มีวันหมดอายุ), notification ให้ผู้ยื่น และ audit `access.approve`.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ApproveRequest' }
+            example: { comment: อนุมัติ ใช้เพื่อวางแผนการเดินรถเท่านั้น, expires_at: '2027-03-15T00:00:00Z' }
+      responses:
+        '200':
+          description: อนุมัติแล้ว
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [request, grant]
+                properties:
+                  request: { $ref: '#/components/schemas/AccessRequest' }
+                  grant: { $ref: '#/components/schemas/AccessGrant' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/access-requests/{id}/reject:
+    post:
+      tags: [access]
+      operationId: rejectAccessRequest
+      summary: ปฏิเสธคำขอ (ต้องระบุเหตุผล)
+      description: 'Role: data_owner ของ dataset หรือ admin. คำขอต้องเป็น `pending` (ไม่ใช่ → 409)'
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RejectRequest' }
+            example: { comment: ข้อมูลนี้ให้เฉพาะหน่วยงานเดินรถ กรุณาขอผ่านผู้บังคับบัญชา }
+      responses:
+        '200':
+          description: ปฏิเสธแล้ว
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccessRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/access-grants:
+    get:
+      tags: [access]
+      operationId: listMyAccessGrants
+      summary: สิทธิ์ที่ฉันได้รับ (active + หมดอายุ/ถูกเพิกถอนล่าสุด)
+      description: 'Role: viewer ขึ้นไป. คืนเฉพาะของผู้ใช้ปัจจุบัน'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: status
+          in: query
+          schema: { type: string, enum: [active, expired, revoked] }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageMeta'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/AccessGrant' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/access-grants/{id}:
+    delete:
+      tags: [access]
+      operationId: revokeAccessGrant
+      summary: เพิกถอนสิทธิ์
+      description: 'Role: data_owner ของ dataset หรือ admin (ผู้ถือสิทธิ์สละสิทธิ์ตัวเองได้). บันทึก audit `access.revoke` + แจ้งผู้ถือสิทธิ์'
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '204': { description: เพิกถอนแล้ว }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/notifications:
+    get:
+      tags: [notifications]
+      operationId: listNotifications
+      summary: การแจ้งเตือนของฉัน
+      description: 'Role: viewer ขึ้นไป. ข้อความตาม `Accept-Language`. `unread_count` ใช้แสดง badge'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - name: unread
+          in: query
+          schema: { type: boolean }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageMeta'
+                  - type: object
+                    required: [items, unread_count]
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/Notification' } }
+                      unread_count: { type: integer, minimum: 0 }
+              example:
+                items:
+                  - id: 1f2e3d4c-5b6a-4789-8a0b-c1d2e3f4a5b6
+                    type: access_request.approved
+                    title: คำขอสิทธิ์ได้รับอนุมัติ
+                    body: คำขอเข้าถึง "ข้อมูลจำนวนผู้โดยสารโครงการรถไฟฟ้าสายสีน้ำเงิน รายวัน" ได้รับอนุมัติ ถึง 15 มีนาคม 2570
+                    link: /datasets/ridership.blue_line_daily
+                    resource: { type: access_request, id: 9c2d1e7a-3b4f-4a6c-8d9e-1f2a3b4c5d6e }
+                    read_at: null
+                    created_at: '2026-12-15T03:00:00Z'
+                unread_count: 1
+                total: 1
+                page: 1
+                page_size: 20
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/notifications/{id}/read:
+    post:
+      tags: [notifications]
+      operationId: markNotificationRead
+      summary: ทำเครื่องหมายอ่านแล้ว (idempotent)
+      description: 'Role: เจ้าของ notification'
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '204': { description: OK }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/notifications/read-all:
+    post:
+      tags: [notifications]
+      operationId: markAllNotificationsRead
+      summary: อ่านทั้งหมด
+      description: 'Role: viewer ขึ้นไป'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated]
+                properties:
+                  updated: { type: integer, minimum: 0 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/ai/sessions:
+    post:
+      tags: [ai]
+      operationId: createAiSession
+      summary: สร้างห้องสนทนา AI
+      description: 'Role: viewer ขึ้นไป (ถ้า `permissions.ai_enabled`). อายุเก็บตาม `chatRetentionDays`'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AiSessionCreate' }
+            example: { title: ผู้โดยสารสายสีน้ำเงิน ธ.ค. 2569 }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AiSession' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+    get:
+      tags: [ai]
+      operationId: listAiSessions
+      summary: รายการห้องสนทนาของฉัน (ล่าสุดก่อน)
+      description: 'Role: viewer ขึ้นไป. คืนเฉพาะของผู้ใช้ปัจจุบัน'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageMeta'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/AiSession' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/ai/sessions/{sessionId}:
+    get:
+      tags: [ai]
+      operationId: getAiSession
+      summary: รายละเอียดห้องสนทนา
+      description: 'Role: เจ้าของ session เท่านั้น (ของคนอื่น → 404 เพื่อไม่เปิดเผยว่ามีอยู่)'
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AiSession' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [ai]
+      operationId: deleteAiSession
+      summary: ลบห้องสนทนา (soft delete; audit log ยังเก็บ)
+      description: 'Role: เจ้าของ session'
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '204': { description: ลบแล้ว }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/ai/sessions/{sessionId}/messages:
+    get:
+      tags: [ai]
+      operationId: listAiMessages
+      summary: ประวัติข้อความใน session (เก่าก่อน)
+      description: 'Role: เจ้าของ session'
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageMeta'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/AiMessage' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    post:
+      tags: [ai]
+      operationId: sendAiMessage
+      summary: ส่งคำถาม → stream คำตอบแบบ SSE
+      description: |
+        Role: เจ้าของ session, `ai_enabled`. ตรวจ quota ก่อนเริ่ม (เกิน → 429 + `Retry-After` เป็น JSON problem ไม่ใช่ stream).
+        Retrieval กรองตาม role + classification + grant; **`secret` ไม่ถูกใช้เด็ดขาด**. ไม่พบ context ที่มีสิทธิ์ → ตอบว่าไม่พบข้อมูล.
+        บันทึก audit `ai.query` (คำถาม, dataset ที่ใช้, X-Request-Id).
+
+        ### SSE contract (`text/event-stream`, UTF-8)
+        แต่ละ event = `event: <name>` + `data: <JSON บรรทัดเดียว>` + บรรทัดว่าง. ลำดับ:
+        `meta` (1 ครั้ง) → `sources` (0–1 ครั้ง) → `token` (n ครั้ง) → `done` **หรือ** `error` (1 ครั้ง, แล้ว server ปิด stream).
+        Server อาจส่ง comment `: ping` ทุก 15 วินาทีเพื่อกัน proxy ตัด.
+
+        | event | data |
+        |---|---|
+        | `meta` | `{"message_id": uuid, "model": string}` |
+        | `sources` | `[{"dataset_id", "title", "classification", "snippet", "doc_id"}]` |
+        | `token` | `{"text": string}` (ต่อกันเป็นคำตอบ) |
+        | `done` | `{"usage": {"prompt_tokens", "completion_tokens"}, "latency_ms"}` |
+        | `error` | `{"problem": Problem}` (error หลังเริ่ม stream แล้ว เช่น Ollama ล่ม, quota หมดกลางทาง) |
+
+        **ยกเลิก:** client ปิดการเชื่อมต่อ (`AbortController.abort()`) → server หยุด generate ที่ Ollama ทันที,
+        บันทึกข้อความเท่าที่ได้พร้อม `status: cancelled` และนับ token ที่ใช้ไปแล้ว.
+        เนื่องจาก `EventSource` ส่ง POST/ header ไม่ได้ ให้ client ใช้ `fetch` + อ่าน `ReadableStream`.
+
+        ตัวอย่าง:
+        ```
+        event: meta
+        data: {"message_id":"c0a8012e-7d3f-4b2a-9e1c-5f6a7b8c9d0e","model":"qwen2.5:14b"}
+
+        event: sources
+        data: [{"dataset_id":"ridership.blue_line_daily","title":"ข้อมูลจำนวนผู้โดยสารโครงการรถไฟฟ้าสายสีน้ำเงิน รายวัน","classification":"internal","snippet":"1 ธ.ค. 2569 ผู้โดยสารรวม 512,340 คน","doc_id":"ridership.blue_line_daily#2569-12"}]
+
+        event: token
+        data: {"text":"ผู้โดยสารสายสีน้ำเงิน"}
+
+        event: token
+        data: {"text":"วันที่ 1 ธันวาคม 2569 มีทั้งหมด 512,340 คน"}
+
+        event: done
+        data: {"usage":{"prompt_tokens":812,"completion_tokens":46},"latency_ms":2310}
+
+        ```
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AiMessageCreate' }
+            example:
+              content: เดือนธันวาคม 2569 ผู้โดยสารสายสีน้ำเงินเฉลี่ยวันละกี่คน
+              dataset_ids: [ridership.blue_line_daily]
+      responses:
+        '200':
+          description: SSE stream (ดู description)
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+            Cache-Control: { schema: { type: string }, example: no-cache }
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: ลำดับ event ตาม SSE contract; payload ของแต่ละ event ดู schemas `SseMeta`, `SseSources`, `SseToken`, `SseDone`, `SseError`
+              x-sse-events:
+                meta: { $ref: '#/components/schemas/SseMeta' }
+                sources: { $ref: '#/components/schemas/SseSources' }
+                token: { $ref: '#/components/schemas/SseToken' }
+                done: { $ref: '#/components/schemas/SseDone' }
+                error: { $ref: '#/components/schemas/SseError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503':
+          description: LLM ไม่พร้อม (ก่อนเริ่ม stream)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /v1/ai/quota:
+    get:
+      tags: [ai]
+      operationId: getAiQuota
+      summary: Quota AI ของฉันวันนี้
+      description: 'Role: viewer ขึ้นไป. รีเซ็ตเที่ยงคืน Asia/Bangkok'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AiQuota' }
+              example: { daily_token_limit: 50000, used_tokens: 12480, remaining_tokens: 37520, resets_at: '2026-12-15T17:00:00Z' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/admin/users:
+    get:
+      tags: [admin]
+      operationId: adminListUsers
+      summary: รายชื่อผู้ใช้
+      description: 'Role: admin'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: q
+          in: query
+          description: ชื่อ / username / email
+          schema: { type: string }
+        - name: role
+          in: query
+          schema: { $ref: '#/components/schemas/Role' }
+        - name: department
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string, enum: [active, disabled] }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageMeta'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/AdminUser' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/admin/users/{userId}:
+    get:
+      tags: [admin]
+      operationId: adminGetUser
+      summary: รายละเอียดผู้ใช้ (roles, grants, กิจกรรมล่าสุด)
+      description: 'Role: admin'
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminUserDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/admin/users/{userId}/roles:
+    put:
+      tags: [admin]
+      operationId: adminSetUserRoles
+      summary: กำหนด roles ของผู้ใช้ (แทนที่ทั้งชุด, เขียนกลับ Keycloak)
+      description: |
+        Role: admin. แทนที่ realm roles ทั้งชุดใน Keycloak. admin ถอด `admin` ของตัวเองไม่ได้ (409) เพื่อกันระบบไม่มี admin.
+        บันทึก audit `user.roles.update` (before/after). มีผลกับ token ถัดไปของผู้ใช้.
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [roles]
+              properties:
+                roles: { type: array, uniqueItems: true, minItems: 1, items: { $ref: '#/components/schemas/Role' } }
+                reason: { type: string, maxLength: 500 }
+            example: { roles: [analyst, data_owner], reason: ได้รับมอบหมายเป็นเจ้าของข้อมูลผู้โดยสาร ฝปก. }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminUser' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/admin/users/sync:
+    post:
+      tags: [admin]
+      operationId: adminSyncUsers
+      summary: Sync ผู้ใช้/สถานะ/roles จาก Keycloak
+      description: 'Role: admin. ทำแบบ synchronous (คาดว่าผู้ใช้ไม่เกินหลักพัน). ระหว่าง sync อยู่ เรียกซ้ำ → 409'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserSyncResult' }
+              example: { created: 12, updated: 340, disabled: 3, unchanged: 1210, started_at: '2026-12-15T03:00:00Z', finished_at: '2026-12-15T03:00:08Z' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '502':
+          description: Keycloak Admin API ไม่ตอบ
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /v1/admin/roles:
+    get:
+      tags: [admin]
+      operationId: adminListRoles
+      summary: รายการ roles และสิทธิ์ของแต่ละ role
+      description: 'Role: admin'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/RoleInfo' } }
+              example:
+                items:
+                  - { name: viewer, label: ผู้ใช้ทั่วไป, max_classification: internal, permissions: [dataset.read_metadata, dataset.preview, dashboard.view, ai.chat, access.request], user_count: 1320 }
+                  - { name: admin, label: ผู้ดูแลระบบ, max_classification: confidential, permissions: ['*'], user_count: 4 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/audit-logs:
+    get:
+      tags: [admin]
+      operationId: adminListAuditLogs
+      summary: ค้น audit log / export CSV
+      description: |
+        Role: admin. `Accept: text/csv` → ส่งออก CSV UTF-8 **with BOM** (stream, ไม่แบ่งหน้า — ใช้ filter เดียวกัน, ไม่สน page/page_size)
+        พร้อม `Content-Disposition: attachment`. การ export ถูกบันทึก audit `audit.export`. ช่วงเวลาสูงสุด 366 วัน (เกิน → 422).
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: actor
+          in: query
+          description: user id หรือ username
+          schema: { type: string }
+        - name: action
+          in: query
+          schema: { type: string }
+          example: dataset.download
+        - name: resource_type
+          in: query
+          schema: { type: string, enum: [dataset, dashboard, access_request, access_grant, user, ai_session, setting, audit] }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+          example: '2026-12-01T00:00:00Z'
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+          example: '2026-12-15T23:59:59Z'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageMeta'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items: { type: array, items: { $ref: '#/components/schemas/AuditLog' } }
+              example:
+                items:
+                  - id: 8d7c6b5a-4f3e-4d2c-9b1a-0e9f8d7c6b5a
+                    occurred_at: '2026-12-15T02:15:00Z'
+                    actor: { id: 7b1c2e4a-0f1d-4c55-9b0e-2f6a1c9d0e11, username: somchai.j }
+                    action: dataset.download
+                    resource_type: dataset
+                    resource_id: ridership.blue_line_daily
+                    result: success
+                    ip: 10.20.30.40
+                    request_id: 01JF3Z8Q2W7X9Y0ABCDEF12345
+                    details: { format: csv, rows: 1461, masked_columns: [] }
+                total: 1
+                page: 1
+                page_size: 20
+            text/csv:
+              schema: { type: string, description: 'UTF-8 with BOM; header: occurred_at,actor_id,actor_username,action,resource_type,resource_id,result,ip,request_id,details' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/admin/settings:
+    get:
+      tags: [admin]
+      operationId: adminGetSettings
+      summary: ค่าตั้งระบบ
+      description: 'Role: admin'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Settings' }
+              example: { chatRetentionDays: 90, aiDailyTokenQuota: 50000, previewRowLimit: 100, guestTokenTtlSeconds: 300, maintenanceMode: false, updated_at: '2026-12-14T09:00:00Z', updated_by: admin.it }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      tags: [admin]
+      operationId: adminUpdateSettings
+      summary: แก้ค่าตั้งระบบ (แทนที่ทั้งชุด)
+      description: 'Role: admin. บันทึก audit `setting.update` (before/after). `maintenanceMode: true` → endpoint อื่นที่ไม่ใช่ admin คืน 503'
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SettingsUpdate' }
+            example: { chatRetentionDays: 90, aiDailyTokenQuota: 50000, previewRowLimit: 100, guestTokenTtlSeconds: 300, maintenanceMode: false }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Settings' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Keycloak access token (realm/client รอ C6). ตรวจ JWKS, iss, aud, exp. claims ที่ใช้ realm_access.roles, department
+
+  parameters:
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: ID สำหรับ trace; ไม่ส่ง → server สร้าง (ULID) และส่งกลับใน response header
+      schema: { type: string, maxLength: 64 }
+    AcceptLanguage:
+      name: Accept-Language
+      in: header
+      required: false
+      schema: { type: string, enum: [th, en], default: th }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: UUID; แนะนำให้ส่งทุกครั้ง. ซ้ำ + body เดิม (24 ชม.) → คืนผลเดิม; ซ้ำ + body ต่าง → 409
+      schema: { type: string, format: uuid }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    PageSize:
+      name: page_size
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    DatasetId:
+      name: datasetId
+      in: path
+      required: true
+      description: ID ของ dataset (อิง FQN ใน OpenMetadata, รอ C3)
+      schema: { type: string, pattern: '^[a-z0-9_.-]{1,200}$' }
+      example: ridership.blue_line_daily
+    DashboardId:
+      name: dashboardId
+      in: path
+      required: true
+      schema: { type: string }
+      example: dash.ridership_overview
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    UserId:
+      name: userId
+      in: path
+      required: true
+      description: Keycloak user id (sub)
+      schema: { type: string, format: uuid }
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  headers:
+    X-Request-Id:
+      description: Request ID (echo จาก request หรือ server สร้าง)
+      schema: { type: string }
+    Retry-After:
+      description: จำนวนวินาทีที่ควรรอก่อนลองใหม่
+      schema: { type: integer, minimum: 0 }
+    X-Masked-Columns:
+      description: รายชื่อคอลัมน์ที่ถูก mask คั่นด้วย comma (ว่าง = ไม่มี)
+      schema: { type: string }
+      example: EmployeeNationalID,EmployeeMobilePhone
+
+  responses:
+    Unauthorized:
+      description: ไม่มี / token ไม่ถูกต้อง / หมดอายุ
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+        WWW-Authenticate: { schema: { type: string }, example: Bearer error="invalid_token" }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: https://data-portal.mrta.internal/problems/unauthorized
+            title: ต้องเข้าสู่ระบบ
+            status: 401
+            detail: token หมดอายุ กรุณาเข้าสู่ระบบใหม่
+            instance: /v1/me
+            request_id: 01JF3Z8Q2W7X9Y0ABCDEF12345
+    Forbidden:
+      description: ไม่มีสิทธิ์ (role / classification / grant)
+      headers: { X-Request-Id: { $ref: '#/components/headers/X-Request-Id' } }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: https://data-portal.mrta.internal/problems/access-denied
+            title: ไม่มีสิทธิ์เข้าถึงข้อมูล
+            status: 403
+            detail: ชุดข้อมูลนี้เป็นชั้น confidential ต้องยื่นคำขอสิทธิ์ก่อนดาวน์โหลด
+            instance: /v1/datasets/revenue.blue_line_monthly/download
+            request_id: 01JF3Z8Q2W7X9Y0ABCDEF12345
+    NotFound:
+      description: ไม่พบ (หรือผู้ใช้ไม่มีสิทธิ์มองเห็น)
+      headers: { X-Request-Id: { $ref: '#/components/headers/X-Request-Id' } }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: สถานะไม่ถูกต้องสำหรับการกระทำนี้ / Idempotency-Key ซ้ำแต่ body ต่าง / ซ้ำซ้อน
+      headers: { X-Request-Id: { $ref: '#/components/headers/X-Request-Id' } }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    ValidationError:
+      description: ข้อมูลไม่ผ่านการตรวจสอบ (มี `errors[]`)
+      headers: { X-Request-Id: { $ref: '#/components/headers/X-Request-Id' } }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: https://data-portal.mrta.internal/problems/validation
+            title: ข้อมูลไม่ถูกต้อง
+            status: 422
+            detail: มีข้อมูล 2 รายการไม่ผ่านการตรวจสอบ
+            instance: /v1/access-requests
+            request_id: 01JF3Z8Q2W7X9Y0ABCDEF12345
+            errors:
+              - { field: purpose, code: too_short, message: กรุณาระบุวัตถุประสงค์อย่างน้อย 10 ตัวอักษร }
+              - { field: requested_duration_days, code: out_of_range, message: ระยะเวลาต้องอยู่ระหว่าง 1–365 วัน }
+    TooManyRequests:
+      description: เกิน rate limit หรือ AI quota
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+        Retry-After: { $ref: '#/components/headers/Retry-After' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: https://data-portal.mrta.internal/problems/ai-quota-exceeded
+            title: ใช้ AI ครบโควตาวันนี้แล้ว
+            status: 429
+            detail: ใช้ไป 50,000 จาก 50,000 token จะรีเซ็ตเวลา 00:00 น.
+            instance: /v1/ai/sessions/3f9a2b1c-4d5e-4f6a-8b7c-9d0e1f2a3b4c/messages
+            request_id: 01JF3Z8Q2W7X9Y0ABCDEF12345
+
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 Problem Details (+ request_id, errors)
+      required: [type, title, status]
+      properties:
+        type: { type: string, format: uri, description: 'URI ของประเภทปัญหา (default about:blank)' }
+        title: { type: string, description: สรุปสั้น ตาม Accept-Language }
+        status: { type: integer, minimum: 400, maximum: 599 }
+        detail: { type: string }
+        instance: { type: string, description: path ของ request }
+        request_id: { type: string }
+        errors:
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: { type: string, description: 'JSON pointer หรือชื่อ field/query เช่น `purpose`' }
+              code: { type: string }
+              message: { type: string }
+
+    Classification:
+      type: string
+      enum: [public, internal, confidential, secret]
+      description: 'PROPOSAL (รอ C1 ใน 03-Contracts): ชั้นความลับ 4 ระดับ ค่าต้องตรงกันทั้ง web-portal, api, data-platform. `secret` ห้ามเข้า RAG'
+
+    Role:
+      type: string
+      enum: [viewer, analyst, data_owner, admin]
+      description: PROPOSAL (รอ C6) — Keycloak realm roles
+
+    PageMeta:
+      type: object
+      required: [total, page, page_size]
+      properties:
+        total: { type: integer, minimum: 0 }
+        page: { type: integer, minimum: 1 }
+        page_size: { type: integer, minimum: 1, maximum: 100 }
+
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [ok, degraded, down] }
+        version: { type: string }
+        checks:
+          type: object
+          additionalProperties: { type: string, enum: [ok, degraded, down] }
+
+    UserRef:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        display_name: { type: string }
+        department: { type: string }
+
+    Me:
+      type: object
+      required: [user, roles, permissions]
+      properties:
+        user:
+          type: object
+          required: [id, username, display_name]
+          properties:
+            id: { type: string, format: uuid }
+            username: { type: string }
+            display_name: { type: string }
+            email: { type: string, format: email }
+            status: { type: string, enum: [active, disabled] }
+        roles: { type: array, items: { $ref: '#/components/schemas/Role' } }
+        department: { type: [string, 'null'], description: จาก claim `department` (รอ C6) }
+        permissions:
+          type: object
+          required: [max_classification, can_request_access, can_review_requests, is_admin]
+          properties:
+            max_classification: { $ref: '#/components/schemas/Classification' }
+            can_request_access: { type: boolean }
+            can_review_requests: { type: boolean, description: เป็น data_owner/admin }
+            is_admin: { type: boolean }
+            active_grants: { type: integer }
+            pending_requests: { type: integer }
+            ai_enabled: { type: boolean }
+
+    Owner:
+      type: object
+      required: [department]
+      properties:
+        department: { type: string, example: ฝปก. }
+        name: { type: string }
+        user_id: { type: [string, 'null'], format: uuid }
+
+    MyAccessLevel:
+      type: string
+      enum: [owner, granted, open, requestable, pending, none]
+      description: 'owner=เป็นเจ้าของ, granted=มี grant, open=เข้าได้จาก role/classification, requestable=ต้องขอสิทธิ์, pending=มีคำขอรออยู่, none=ขอไม่ได้'
+
+    DatasetSummary:
+      type: object
+      required: [id, title, classification, owner]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        description: { type: string }
+        category: { type: string }
+        classification: { $ref: '#/components/schemas/Classification' }
+        owner: { $ref: '#/components/schemas/Owner' }
+        tags: { type: array, items: { type: string } }
+        quality_score: { type: [number, 'null'], minimum: 0, maximum: 100 }
+        last_refreshed_at: { type: [string, 'null'], format: date-time }
+        my_access: { $ref: '#/components/schemas/MyAccessLevel' }
+
+    Column:
+      type: object
+      required: [name, data_type, pii]
+      properties:
+        name: { type: string }
+        data_type: { type: string }
+        description: { type: string }
+        nullable: { type: boolean }
+        is_primary_key: { type: boolean }
+        pii: { type: boolean, description: 'flag `pii: true` จาก OpenMetadata (รอ C2) — mask ก่อนส่งออก' }
+
+    QualityScore:
+      type: object
+      required: [overall, dimensions]
+      description: คะแนน 0–100 (ชื่อ field ใน OpenMetadata รอ C3)
+      properties:
+        overall: { type: number, minimum: 0, maximum: 100 }
+        dimensions:
+          type: object
+          required: [completeness, accuracy, consistency, timeliness, validity]
+          properties:
+            completeness: { type: number, minimum: 0, maximum: 100 }
+            accuracy: { type: number, minimum: 0, maximum: 100 }
+            consistency: { type: number, minimum: 0, maximum: 100 }
+            timeliness: { type: number, minimum: 0, maximum: 100 }
+            validity: { type: number, minimum: 0, maximum: 100 }
+        evaluated_at: { type: string, format: date-time }
+
+    DatasetDetail:
+      allOf:
+        - $ref: '#/components/schemas/DatasetSummary'
+        - type: object
+          required: [columns, my_access]
+          properties:
+            source_format: { type: string, enum: [Database, Excel, API, Other] }
+            table_fqn: { type: string }
+            version: { type: string }
+            row_count: { type: [integer, 'null'] }
+            columns: { type: array, items: { $ref: '#/components/schemas/Column' } }
+            quality_score: { oneOf: [{ $ref: '#/components/schemas/QualityScore' }, { type: 'null' }] }
+            refresh:
+              type: object
+              properties:
+                schedule: { type: string }
+                last_refreshed_at: { type: [string, 'null'], format: date-time }
+                next_refresh_at: { type: [string, 'null'], format: date-time }
+                status: { type: string, enum: [success, failed, running, unknown] }
+            my_access:
+              type: object
+              required: [level, can_preview, can_download]
+              properties:
+                level: { $ref: '#/components/schemas/MyAccessLevel' }
+                can_preview: { type: boolean }
+                can_download: { type: boolean }
+                grant_id: { type: [string, 'null'], format: uuid }
+                expires_at: { type: [string, 'null'], format: date-time }
+                pending_request_id: { type: [string, 'null'], format: uuid }
+            updated_at: { type: string, format: date-time }
+
+    Lineage:
+      type: object
+      required: [dataset_id, nodes, edges]
+      properties:
+        dataset_id: { type: string }
+        nodes:
+          type: array
+          items:
+            type: object
+            required: [id, type, restricted]
+            properties:
+              id: { type: string }
+              title: { type: [string, 'null'] }
+              type: { type: string, enum: [source, table, dashboard, pipeline] }
+              restricted: { type: boolean }
+        edges:
+          type: array
+          items:
+            type: object
+            required: [from, to]
+            properties:
+              from: { type: string }
+              to: { type: string }
+
+    DatasetPreview:
+      type: object
+      required: [dataset_id, columns, rows, row_count, limit, masked_columns]
+      properties:
+        dataset_id: { type: string }
+        columns:
+          type: array
+          items:
+            type: object
+            required: [name, data_type, pii]
+            properties:
+              name: { type: string }
+              data_type: { type: string }
+              pii: { type: boolean }
+        rows:
+          type: array
+          maxItems: 100
+          items: { type: array, items: {} }
+          description: แต่ละแถวเรียงตาม columns · ค่า PII ถูกแทนด้วย `"***"` (หรือ mask บางส่วน)
+        row_count: { type: integer, maximum: 100 }
+        limit: { type: integer, maximum: 100 }
+        truncated: { type: boolean }
+        masked_columns: { type: array, items: { type: string } }
+
+    Dashboard:
+      type: object
+      required: [id, title, classification]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        description: { type: string }
+        classification: { $ref: '#/components/schemas/Classification' }
+        owner: { $ref: '#/components/schemas/Owner' }
+        dataset_ids: { type: array, items: { type: string } }
+        thumbnail_url: { type: [string, 'null'], format: uri }
+        updated_at: { type: string, format: date-time }
+
+    GuestToken:
+      type: object
+      required: [token, expires_at, superset_dashboard_uuid]
+      properties:
+        token: { type: string, description: 'Superset guest token (RLS ใส่ที่ server แล้ว)' }
+        expires_at: { type: string, format: date-time }
+        superset_dashboard_uuid: { type: string, format: uuid }
+        superset_domain: { type: string, format: uri }
+
+    AccessLevel:
+      type: string
+      enum: [preview, download]
+
+    AccessRequestStatus:
+      type: string
+      enum: [pending, approved, rejected, cancelled, expired]
+
+    AccessRequestCreate:
+      type: object
+      required: [dataset_id, access_level, purpose]
+      properties:
+        dataset_id: { type: string }
+        access_level: { $ref: '#/components/schemas/AccessLevel' }
+        purpose: { type: string, minLength: 10, maxLength: 1000 }
+        requested_duration_days: { type: integer, minimum: 1, maximum: 365, default: 90 }
+
+    AccessRequest:
+      type: object
+      required: [id, dataset_id, requester, access_level, purpose, status, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        dataset_id: { type: string }
+        dataset_title: { type: string }
+        classification: { $ref: '#/components/schemas/Classification' }
+        requester: { $ref: '#/components/schemas/UserRef' }
+        access_level: { $ref: '#/components/schemas/AccessLevel' }
+        purpose: { type: string }
+        requested_duration_days: { type: integer }
+        status: { $ref: '#/components/schemas/AccessRequestStatus' }
+        reviewer: { oneOf: [{ $ref: '#/components/schemas/UserRef' }, { type: 'null' }] }
+        review_comment: { type: [string, 'null'] }
+        grant_id: { type: [string, 'null'], format: uuid }
+        created_at: { type: string, format: date-time }
+        reviewed_at: { type: [string, 'null'], format: date-time }
+
+    ApproveRequest:
+      type: object
+      properties:
+        comment: { type: string, maxLength: 1000 }
+        expires_at: { type: string, format: date-time, description: 'ไม่ส่ง = now + requested_duration_days' }
+        access_level: { $ref: '#/components/schemas/AccessLevel' }
+
+    RejectRequest:
+      type: object
+      required: [comment]
+      properties:
+        comment: { type: string, minLength: 1, maxLength: 1000 }
+
+    AccessGrant:
+      type: object
+      required: [id, dataset_id, user, access_level, status, granted_at, expires_at]
+      properties:
+        id: { type: string, format: uuid }
+        dataset_id: { type: string }
+        dataset_title: { type: string }
+        user: { $ref: '#/components/schemas/UserRef' }
+        access_level: { $ref: '#/components/schemas/AccessLevel' }
+        status: { type: string, enum: [active, expired, revoked] }
+        request_id: { type: [string, 'null'], format: uuid }
+        granted_by: { $ref: '#/components/schemas/UserRef' }
+        granted_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        revoked_at: { type: [string, 'null'], format: date-time }
+      example:
+        id: 4a8f1d2c-6b1e-4c3d-9a7f-0e2b5c6d7e8f
+        dataset_id: ridership.blue_line_daily
+        dataset_title: ข้อมูลจำนวนผู้โดยสารโครงการรถไฟฟ้าสายสีน้ำเงิน รายวัน
+        user: { id: 7b1c2e4a-0f1d-4c55-9b0e-2f6a1c9d0e11, display_name: สมชาย ใจดี }
+        access_level: download
+        status: active
+        request_id: 9c2d1e7a-3b4f-4a6c-8d9e-1f2a3b4c5d6e
+        granted_by: { id: 2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f, display_name: วิภา ศรีสุข }
+        granted_at: '2026-12-15T03:00:00Z'
+        expires_at: '2027-03-15T00:00:00Z'
+        revoked_at: null
+
+    Notification:
+      type: object
+      required: [id, type, title, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string, enum: [access_request.created, access_request.approved, access_request.rejected, access_grant.expiring, access_grant.revoked, dataset.refresh_failed, system.announcement] }
+        title: { type: string }
+        body: { type: string }
+        link: { type: [string, 'null'], description: path ใน web-portal }
+        resource:
+          type: object
+          properties:
+            type: { type: string }
+            id: { type: string }
+        read_at: { type: [string, 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
+
+    AiSessionCreate:
+      type: object
+      properties:
+        title: { type: string, maxLength: 200, description: 'ไม่ส่ง = ตั้งจากคำถามแรก' }
+
+    AiSession:
+      type: object
+      required: [id, title, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        message_count: { type: integer }
+        created_at: { type: string, format: date-time }
+        last_message_at: { type: [string, 'null'], format: date-time }
+        expires_at: { type: string, format: date-time, description: ตาม chatRetentionDays }
+      example: { id: 3f9a2b1c-4d5e-4f6a-8b7c-9d0e1f2a3b4c, title: ผู้โดยสารสายสีน้ำเงิน ธ.ค. 2569, message_count: 2, created_at: '2026-12-15T02:30:00Z', last_message_at: '2026-12-15T02:31:00Z', expires_at: '2027-03-15T02:30:00Z' }
+
+    AiMessageCreate:
+      type: object
+      required: [content]
+      properties:
+        content: { type: string, minLength: 1, maxLength: 4000 }
+        dataset_ids:
+          type: array
+          maxItems: 10
+          items: { type: string }
+          description: จำกัดขอบเขตการค้น (optional) — dataset ที่ไม่มีสิทธิ์จะถูกตัดทิ้งเงียบ ๆ
+
+    Source:
+      type: object
+      required: [dataset_id, title, classification, doc_id]
+      properties:
+        dataset_id: { type: string }
+        title: { type: string }
+        classification: { $ref: '#/components/schemas/Classification' }
+        snippet: { type: string }
+        doc_id: { type: string }
+
+    AiMessage:
+      type: object
+      required: [id, role, content, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        role: { type: string, enum: [user, assistant] }
+        content: { type: string }
+        status: { type: string, enum: [completed, cancelled, error] }
+        model: { type: [string, 'null'] }
+        sources: { type: array, items: { $ref: '#/components/schemas/Source' } }
+        usage:
+          type: [object, 'null']
+          properties:
+            prompt_tokens: { type: integer }
+            completion_tokens: { type: integer }
+        latency_ms: { type: [integer, 'null'] }
+        created_at: { type: string, format: date-time }
+
+    SseMeta:
+      type: object
+      required: [message_id, model]
+      properties:
+        message_id: { type: string, format: uuid }
+        model: { type: string }
+    SseSources:
+      type: array
+      items: { $ref: '#/components/schemas/Source' }
+    SseToken:
+      type: object
+      required: [text]
+      properties:
+        text: { type: string }
+    SseDone:
+      type: object
+      required: [usage, latency_ms]
+      properties:
+        usage:
+          type: object
+          required: [prompt_tokens, completion_tokens]
+          properties:
+            prompt_tokens: { type: integer }
+            completion_tokens: { type: integer }
+        latency_ms: { type: integer }
+    SseError:
+      type: object
+      required: [problem]
+      properties:
+        problem: { $ref: '#/components/schemas/Problem' }
+
+    AiQuota:
+      type: object
+      required: [daily_token_limit, used_tokens, remaining_tokens, resets_at]
+      properties:
+        daily_token_limit: { type: integer }
+        used_tokens: { type: integer }
+        remaining_tokens: { type: integer }
+        resets_at: { type: string, format: date-time }
+
+    AdminUser:
+      type: object
+      required: [id, username, roles, status]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        display_name: { type: string }
+        email: { type: string, format: email }
+        department: { type: [string, 'null'] }
+        roles: { type: array, items: { $ref: '#/components/schemas/Role' } }
+        status: { type: string, enum: [active, disabled] }
+        last_login_at: { type: [string, 'null'], format: date-time }
+        synced_at: { type: [string, 'null'], format: date-time }
+      example: { id: 7b1c2e4a-0f1d-4c55-9b0e-2f6a1c9d0e11, username: somchai.j, display_name: สมชาย ใจดี, email: somchai.j@mrta.co.th, department: ฝนย., roles: [analyst], status: active, last_login_at: '2026-12-15T01:55:00Z', synced_at: '2026-12-15T03:00:08Z' }
+
+    AdminUserDetail:
+      allOf:
+        - $ref: '#/components/schemas/AdminUser'
+        - type: object
+          properties:
+            active_grants: { type: array, items: { $ref: '#/components/schemas/AccessGrant' } }
+            owned_datasets: { type: array, items: { type: string } }
+            recent_activity: { type: array, maxItems: 20, items: { $ref: '#/components/schemas/AuditLog' } }
+
+    RoleInfo:
+      type: object
+      required: [name, permissions]
+      properties:
+        name: { $ref: '#/components/schemas/Role' }
+        label: { type: string }
+        max_classification: { $ref: '#/components/schemas/Classification' }
+        permissions: { type: array, items: { type: string } }
+        user_count: { type: integer }
+
+    UserSyncResult:
+      type: object
+      required: [created, updated, disabled, unchanged]
+      properties:
+        created: { type: integer }
+        updated: { type: integer }
+        disabled: { type: integer }
+        unchanged: { type: integer }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+
+    AuditLog:
+      type: object
+      required: [id, occurred_at, actor, action, resource_type, result]
+      properties:
+        id: { type: string, format: uuid }
+        occurred_at: { type: string, format: date-time }
+        actor:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            username: { type: string }
+        action: { type: string, description: 'เช่น dataset.preview, dataset.download, dashboard.view, access.approve, access.revoke, user.roles.update, ai.query, setting.update, audit.export' }
+        resource_type: { type: string }
+        resource_id: { type: [string, 'null'] }
+        result: { type: string, enum: [success, denied, error] }
+        ip: { type: string }
+        request_id: { type: string }
+        details: { type: object, additionalProperties: true }
+
+    SettingsUpdate:
+      type: object
+      required: [chatRetentionDays, aiDailyTokenQuota, previewRowLimit, guestTokenTtlSeconds, maintenanceMode]
+      properties:
+        chatRetentionDays: { type: integer, minimum: 1, maximum: 3650 }
+        aiDailyTokenQuota: { type: integer, minimum: 0, description: token ต่อผู้ใช้ต่อวัน (0 = ปิด AI) }
+        previewRowLimit: { type: integer, minimum: 1, maximum: 100 }
+        guestTokenTtlSeconds: { type: integer, minimum: 60, maximum: 3600 }
+        maintenanceMode: { type: boolean }
+
+    Settings:
+      allOf:
+        - $ref: '#/components/schemas/SettingsUpdate'
+        - type: object
+          properties:
+            updated_at: { type: string, format: date-time }
+            updated_by: { type: string }
