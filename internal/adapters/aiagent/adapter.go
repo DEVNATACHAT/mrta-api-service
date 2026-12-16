@@ -261,8 +261,16 @@ func mapAgentSource(name string) models.Source {
 		title string
 		cls   string
 	}{
-		"ridership_daily":          {"ridership.blue_line_daily", "ข้อมูลผู้โดยสารรายวันแยกสายรถไฟฟ้า", constants.ClassPublic},
-		"ridership_monthly":        {"ridership.blue_line_monthly", "ข้อมูลผู้โดยสารรายเดือนแยกสายรถไฟฟ้า", constants.ClassPublic},
+		"ridership_daily":          {"ridership.blue_line_daily", "ข้อมูลผู้โดยสารรายวัน สายสีน้ำเงิน", constants.ClassPublic},
+		"ridership_daily_blue":     {"ridership.blue_line_daily", "ข้อมูลผู้โดยสารรายวัน สายสีน้ำเงิน", constants.ClassPublic},
+		"ridership_daily_purple":   {"ridership.purple_line_daily", "ข้อมูลผู้โดยสารรายวัน สายสีม่วง", constants.ClassPublic},
+		"ridership_daily_yellow":   {"ridership.yellow_line_daily", "ข้อมูลผู้โดยสารรายวัน สายสีเหลือง", constants.ClassPublic},
+		"ridership_daily_pink":     {"ridership.pink_line_daily", "ข้อมูลผู้โดยสารรายวัน สายสีชมพู", constants.ClassPublic},
+		"ridership_monthly":       {"ridership.blue_line_monthly", "ข้อมูลผู้โดยสารรายเดือน สายสีน้ำเงิน", constants.ClassPublic},
+		"ridership_monthly_blue":   {"ridership.blue_line_monthly", "ข้อมูลผู้โดยสารรายเดือน สายสีน้ำเงิน", constants.ClassPublic},
+		"ridership_monthly_purple": {"ridership.purple_line_monthly", "ข้อมูลผู้โดยสารรายเดือน สายสีม่วง", constants.ClassPublic},
+		"ridership_monthly_yellow": {"ridership.yellow_line_monthly", "ข้อมูลผู้โดยสารรายเดือน สายสีเหลือง", constants.ClassPublic},
+		"ridership_monthly_pink":   {"ridership.pink_line_monthly", "ข้อมูลผู้โดยสารรายเดือน สายสีชมพู", constants.ClassPublic},
 		"ridership_station_yearly": {"ridership.blue_line_station_yearly", "ข้อมูลผู้โดยสารเข้าออกแยกสถานีและปี", constants.ClassPublic},
 		"revenue_monthly":          {"revenue.blue_line_monthly", "ข้อมูลรายได้ค่าโดยสารรายเดือน", constants.ClassInternal},
 		"operations_monthly":       {"operations.blue_line_punctuality", "ข้อมูลสรุปผลการเดินรถรายเดือน", constants.ClassPublic},

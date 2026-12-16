@@ -33,7 +33,8 @@ func NewAdapter(chatBaseURL, apiKey, chatModel, embedURL, embedModel string) *Ad
 		chatModel:   chatModel,
 		embedURL:    strings.TrimRight(embedURL, "/"),
 		embedModel:  embedModel,
-		embedClient: &http.Client{Timeout: 10 * time.Second},
+		// Cold model load on the first local embedding request can exceed 10s.
+		embedClient: &http.Client{Timeout: 30 * time.Second},
 		chatClient:  &http.Client{}, // no fixed timeout — governed by request ctx cancellation
 		cb:          adapters.NewCircuitBreaker(5, 30*time.Second, 30*time.Second),
 	}
